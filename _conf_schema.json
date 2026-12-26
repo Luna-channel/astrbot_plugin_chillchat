@@ -9,12 +9,25 @@
                 "hint": "所有未分配到VIP档位的用户/群适用此上限。字符数=每个汉字、字母、标点各算1",
                 "default": 8000
             },
+            "trim_target_ratio": {
+                "description": "触发裁剪后的保留比例",
+                "type": "float",
+                "hint": "超过上限时一次性裁剪至 上限×该比例（默认0.7，范围0.1~1.0）。留出缓冲区间可大幅提高LLM前缀缓存命中率；设为1.0则紧贴上限裁剪",
+                "default": 0.7
+            },
             "apply_to": {
                 "description": "生效范围",
                 "type": "string",
                 "options": ["private", "group", "all"],
                 "hint": "private=仅私聊，group=仅群聊，all=全部",
                 "default": "private"
+            },
+            "trim_mode": {
+                "description": "裁剪模式",
+                "type": "string",
+                "options": ["payload_only", "in_place"],
+                "hint": "payload_only=仅裁剪发给AI的请求体（推荐，不破坏正式库历史记录，且自动排在BetaCore群聊重排之后）；in_place=旧版原地裁剪（会同步写回数据库）",
+                "default": "payload_only"
             }
         }
     },
@@ -26,6 +39,12 @@
                 "description": "VIP最大字符数",
                 "type": "int",
                 "hint": "VIP档位上限，设为0表示不启用VIP档",
+                "default": 0
+            },
+            "vip_trim_target_ratio": {
+                "description": "VIP触发裁剪后的保留比例",
+                "type": "float",
+                "hint": "VIP档位超过上限时一次性裁剪至 VIP上限×该比例（范围0.1~1.0）；设为0表示沿用基础设置的保留比例",
                 "default": 0
             },
             "vip_users": {

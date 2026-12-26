@@ -1,22 +1,46 @@
+import contextvars
+from typing import Any
+
 from astrbot.api import logger
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 
+# 当前协程请求上下文的裁剪计划：(effective_max, effective_ratio, system_prompt_prefix) 或 None（跳过裁剪）
+_CURRENT_TRIM_PLAN: contextvars.ContextVar[tuple[int, float, str] | None] = (
+    contextvars.ContextVar("chillchat_current_trim_plan", default=None)
+)
 
-@register("chillchat", "柯尔", "上下文字符数裁剪插件（多档位）", "1.1.2")
+# 与 BetaCore / GeminiRelayFix 约定的共享发送层有序管线（priority 越小越先执行：BetaCore=10，ChillChat=20，GeminiRelayFix=30）
+_PIPELINE_ATTR = "_astrbot_payload_pipeline"
+_ORIG_FN_ATTR = "_astrbot_payload_orig_fn"
+_DISPATCHER_ATTR = "_astrbot_payload_dispatcher"
+_CHILLCHAT_HOOK_KEY = "chillchat_payload_trim"
+_CHILLCHAT_HOOK_PRIORITY = 20
+
+
+@register("chillchat", "柯尔", "上下文字符数裁剪插件（多档位）", "1.2.0")
 class ChillChat(Star):
     def __init__(self, context: Context, config: dict):
         super().__init__(context, config)
         # 基础设置
         basic = config.get("basic_settings") or {}
         self.max_chars = self._safe_int(basic.get("max_chars"), 8000)
+        self.trim_target_ratio = self._safe_ratio(
+            basic.get("trim_target_ratio"), 0.7
+        )
         self.apply_to = str(basic.get("apply_to", "private")).lower()
         if self.apply_to not in ("private", "group", "all"):
             self.apply_to = "private"
+        self.trim_mode = str(basic.get("trim_mode", "payload_only")).lower()
+        if self.trim_mode not in ("payload_only", "in_place"):
+            self.trim_mode = "payload_only"
         # VIP设置
         vip = config.get("vip_settings") or {}
         self.vip_max_chars = self._safe_int(vip.get("vip_max_chars"), 0)
+        self.vip_trim_target_ratio = self._safe_optional_ratio(
+            vip.get("vip_trim_target_ratio")
+        )
         self.vip_users = self._to_str_set(vip.get("vip_users", []))
         self.vip_groups = self._to_str_set(vip.get("vip_groups", []))
         # 白名单设置
@@ -24,12 +48,36 @@ class ChillChat(Star):
         self.whitelist_users = self._to_str_set(wl.get("whitelist_users", []))
         self.whitelist_groups = self._to_str_set(wl.get("whitelist_groups", []))
 
+        self._payload_hook_installed = False
+        if self.trim_mode == "payload_only":
+            self._payload_hook_installed = self._install_payload_hook()
+
     def _safe_int(self, value, default: int) -> int:
         """安全转换为整数"""
         try:
             return int(value) if value is not None else default
         except (ValueError, TypeError):
             return default
+
+    def _safe_ratio(self, value, default: float) -> float:
+        """安全转换为 (0.1 ~ 1.0) 范围内的浮点数比例"""
+        try:
+            ratio = float(value) if value is not None else default
+        except (ValueError, TypeError):
+            ratio = default
+        return max(0.1, min(1.0, ratio))
+
+    def _safe_optional_ratio(self, value) -> float:
+        """安全转换为可选比例：<= 0 或无效返回 0.0（表示沿用基础设置），否则钳制到 (0.1 ~ 1.0)"""
+        if value is None:
+            return 0.0
+        try:
+            ratio = float(value)
+        except (ValueError, TypeError):
+            return 0.0
+        if ratio <= 0:
+            return 0.0
+        return max(0.1, min(1.0, ratio))
 
     def _to_str_set(self, items) -> set:
         """将列表转换为字符串集合，兼容数字和字符串混合输入"""
@@ -53,11 +101,9 @@ class ChillChat(Star):
         *args,
         **kwargs,
     ):
-        """在LLM请求前检测历史记录字符数，超限则裁剪"""
+        """在LLM请求前确定裁剪档位；payload_only 模式仅裁剪发包副本不改正式库，in_place 模式原地裁剪"""
         try:
-            # 安全检查：contexts 必须存在且为列表
-            if not request.contexts or not isinstance(request.contexts, list):
-                return
+            _CURRENT_TRIM_PLAN.set(None)
 
             is_private = event.is_private_chat()
 
@@ -79,44 +125,249 @@ class ChillChat(Star):
             if group_id and self._in_whitelist(group_id, self.whitelist_groups):
                 return
 
-            # 确定该用户/群适用的档位上限（优先级：VIP > 默认）
-            effective_max = self._resolve_tier(sender_id, group_id)
+            # 确定该用户/群适用的档位上限与裁剪比例（优先级：VIP > 默认）
+            effective_max, effective_ratio = self._resolve_tier(
+                sender_id, group_id
+            )
 
-            # 计算历史记录总字符数
-            total_chars = self._calc_context_chars(request.contexts)
-
-            # 如果未超限，直接返回
-            if total_chars <= effective_max:
+            # 无损发送层模式：不碰 request.contexts（保护正式库完整历史），交由发送层裁剪发包副本
+            if self.trim_mode == "payload_only" and self._payload_hook_installed:
+                sp_prefix = str(getattr(request, "system_prompt", "") or "").strip()[:64]
+                _CURRENT_TRIM_PLAN.set((effective_max, effective_ratio, sp_prefix))
                 return
 
-            # 裁剪历史记录：从最旧的消息开始移除，保留至少一条
-            original_count = len(request.contexts)
-            while total_chars > effective_max and len(request.contexts) > 1:
-                request.contexts.pop(0)
-                total_chars = self._calc_context_chars(request.contexts)
+            # 旧版原地模式（或发送层钩子未能挂载时的兜底）
+            if not request.contexts or not isinstance(request.contexts, list):
+                return
 
-            # 修复裁剪后可能产生的非法消息序列
-            # （孤儿 tool、开头非 user、不完整的 tool_calls 配对等）
-            request.contexts = self._fix_contexts(request.contexts)
-
-            total_chars = self._calc_context_chars(request.contexts)
-            trimmed_count = original_count - len(request.contexts)
-            if trimmed_count > 0:
+            trimmed, stats = self._trim_history_list(
+                list(request.contexts), effective_max, effective_ratio
+            )
+            if stats["trimmed_count"] > 0:
+                request.contexts[:] = trimmed
                 logger.info(
-                    f"[ChillChat] 裁剪了 {trimmed_count} 条历史记录，"
-                    f"剩余 {len(request.contexts)} 条，当前字符数: {total_chars}"
+                    f"[ChillChat] 触发上限({effective_max})，按比例({effective_ratio:.2f})裁剪了 "
+                    f"{stats['trimmed_count']} 条历史记录，剩余 {len(trimmed)} 条，"
+                    f"字符数: {stats['original_chars']} -> {stats['final_chars']} "
+                    f"(目标 <= {stats['target_chars']})"
                 )
         except Exception as e:
             logger.error(f"[ChillChat] 裁剪上下文时出错: {e}")
 
-    def _resolve_tier(self, sender_id: str, group_id: str | None) -> int:
-        """根据用户/群确定适用的上下文上限，优先级：VIP > 默认"""
+    def _trim_history_list(
+        self, history: list, effective_max: int, effective_ratio: float
+    ) -> tuple[list, dict[str, int]]:
+        """对历史消息列表副本执行高水位裁剪 + 消息序列修复，不修改调用方原列表。"""
+        original_chars = self._calc_context_chars(history)
+        if original_chars <= effective_max:
+            return history, {
+                "original_chars": original_chars,
+                "final_chars": original_chars,
+                "trimmed_count": 0,
+                "target_chars": effective_max,
+            }
+
+        target_chars = max(1, int(effective_max * effective_ratio))
+        working = list(history)
+        total_chars = original_chars
+        original_count = len(working)
+        while total_chars > target_chars and len(working) > 1:
+            working.pop(0)
+            total_chars = self._calc_context_chars(working)
+
+        fixed = self._fix_contexts(working)
+        final_chars = self._calc_context_chars(fixed)
+        return fixed, {
+            "original_chars": original_chars,
+            "final_chars": final_chars,
+            "trimmed_count": original_count - len(fixed),
+            "target_chars": target_chars,
+        }
+
+    def trim_payload_messages(
+        self,
+        messages: list[dict[str, Any]],
+        effective_max: int,
+        effective_ratio: float,
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """无损裁剪发送层 payloads['messages']：保留 system 与当前轮消息，仅裁剪历史部分。"""
+        if not isinstance(messages, list) or len(messages) <= 1:
+            return messages, {
+                "original_chars": 0,
+                "final_chars": 0,
+                "trimmed_count": 0,
+                "target_chars": effective_max,
+            }
+
+        # 分离头部 system 消息
+        sys_end = 0
+        while (
+            sys_end < len(messages)
+            and isinstance(messages[sys_end], dict)
+            and messages[sys_end].get("role") == "system"
+        ):
+            sys_end += 1
+
+        system_msgs = messages[:sys_end]
+        rest = messages[sys_end:]
+
+        # 找到最后一条 user 消息：其之前为历史上下文，其及之后为当前轮（含当前轮工具循环）
+        last_user_idx = -1
+        for i in range(len(rest) - 1, -1, -1):
+            if isinstance(rest[i], dict) and rest[i].get("role") == "user":
+                last_user_idx = i
+                break
+
+        if last_user_idx <= 0:
+            return messages, {
+                "original_chars": 0,
+                "final_chars": 0,
+                "trimmed_count": 0,
+                "target_chars": effective_max,
+            }
+
+        history = rest[:last_user_idx]
+        current_turn = rest[last_user_idx:]
+
+        trimmed_history, stats = self._trim_history_list(
+            history, effective_max, effective_ratio
+        )
+        if stats["trimmed_count"] <= 0:
+            return messages, stats
+
+        return system_msgs + trimmed_history + current_turn, stats
+
+    def _on_payload(self, provider_self: Any, payloads: dict[str, Any]) -> None:
+        plan = _CURRENT_TRIM_PLAN.get()
+        if plan is None or not isinstance(payloads, dict):
+            return
+        messages = payloads.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return
+
+        effective_max, effective_ratio, expected_sp_prefix = plan
+
+        # 宽松防误伤校验：如果主对话记录了 system_prompt 前缀，但本次请求没有匹配的 system 消息
+        # （说明是同一协程内某个工具/后台总结自行发起的 provider.text_chat），直接放行不裁
+        if expected_sp_prefix:
+            first_msg = messages[0] if isinstance(messages[0], dict) else {}
+            if first_msg.get("role") != "system":
+                return
+            actual_sp = str(first_msg.get("content", "") or "").strip()
+            if not actual_sp.startswith(expected_sp_prefix):
+                return
+
+        new_messages, stats = self.trim_payload_messages(
+            messages, effective_max, effective_ratio
+        )
+        if stats["trimmed_count"] > 0:
+            # 同步切片更新临时 context_query，确保图片报错重试时也使用裁剪结果（绝不碰数据库）
+            messages[:] = new_messages
+            payloads["messages"] = messages
+            logger.info(
+                f"[ChillChat] (无损发送层) 触发上限({effective_max})，按比例({effective_ratio:.2f})裁剪了 "
+                f"{stats['trimmed_count']} 条发包历史（正式库未改动），"
+                f"字符数: {stats['original_chars']} -> {stats['final_chars']} "
+                f"(目标 <= {stats['target_chars']})"
+            )
+
+    def _install_payload_hook(self) -> bool:
+        try:
+            from astrbot.core.provider.sources.openai_source import (
+                ProviderOpenAIOfficial,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[ChillChat] 未能导入 ProviderOpenAIOfficial，回退为原地裁剪模式: {exc}"
+            )
+            return False
+
+        if not hasattr(ProviderOpenAIOfficial, "_finally_convert_payload"):
+            logger.warning(
+                "[ChillChat] ProviderOpenAIOfficial 缺少 _finally_convert_payload，回退为原地裁剪模式"
+            )
+            return False
+
+        pipeline = getattr(ProviderOpenAIOfficial, _PIPELINE_ATTR, None)
+        if pipeline is None:
+            orig_fn = ProviderOpenAIOfficial._finally_convert_payload
+            pipeline = []
+            setattr(ProviderOpenAIOfficial, _ORIG_FN_ATTR, orig_fn)
+            setattr(ProviderOpenAIOfficial, _PIPELINE_ATTR, pipeline)
+
+            def _dispatched_finally_convert_payload(
+                provider_self: Any, payloads: dict[str, Any]
+            ) -> None:
+                orig_fn(provider_self, payloads)
+                hooks = list(getattr(ProviderOpenAIOfficial, _PIPELINE_ATTR, None) or [])
+                for _, key, fn in hooks:
+                    try:
+                        fn(provider_self, payloads)
+                    except Exception as exc:
+                        logger.warning(
+                            f"[PayloadPipeline] 钩子 {key} 执行异常，已放行原请求: {exc}"
+                        )
+
+            setattr(ProviderOpenAIOfficial, _DISPATCHER_ATTR, _dispatched_finally_convert_payload)
+            ProviderOpenAIOfficial._finally_convert_payload = (  # type: ignore[method-assign]
+                _dispatched_finally_convert_payload
+            )
+
+        pipeline[:] = [item for item in pipeline if item[1] != _CHILLCHAT_HOOK_KEY]
+        pipeline.append(
+            (_CHILLCHAT_HOOK_PRIORITY, _CHILLCHAT_HOOK_KEY, self._on_payload)
+        )
+        pipeline.sort(key=lambda item: (item[0], item[1]))
+        logger.info("[ChillChat] 已挂载无损发送层裁剪钩子（priority=20，不修改正式库）")
+        return True
+
+    def _uninstall_payload_hook(self) -> None:
+        try:
+            from astrbot.core.provider.sources.openai_source import (
+                ProviderOpenAIOfficial,
+            )
+        except Exception:
+            return
+
+        pipeline = getattr(ProviderOpenAIOfficial, _PIPELINE_ATTR, None)
+        if not isinstance(pipeline, list):
+            return
+
+        pipeline[:] = [item for item in pipeline if item[1] != _CHILLCHAT_HOOK_KEY]
+        if not pipeline:
+            orig_fn = getattr(ProviderOpenAIOfficial, _ORIG_FN_ATTR, None)
+            dispatcher = getattr(ProviderOpenAIOfficial, _DISPATCHER_ATTR, None)
+            if (
+                orig_fn is not None
+                and ProviderOpenAIOfficial._finally_convert_payload is dispatcher
+            ):
+                ProviderOpenAIOfficial._finally_convert_payload = orig_fn  # type: ignore[method-assign]
+                try:
+                    delattr(ProviderOpenAIOfficial, _PIPELINE_ATTR)
+                    delattr(ProviderOpenAIOfficial, _ORIG_FN_ATTR)
+                    delattr(ProviderOpenAIOfficial, _DISPATCHER_ATTR)
+                except Exception:
+                    pass
+
+    async def terminate(self) -> None:
+        self._uninstall_payload_hook()
+
+    def _resolve_tier(
+        self, sender_id: str, group_id: str | None
+    ) -> tuple[int, float]:
+        """根据用户/群确定适用的上下文上限和裁剪保留比例，优先级：VIP > 默认"""
         if self.vip_max_chars > 0:
-            if self._in_whitelist(sender_id, self.vip_users):
-                return self.vip_max_chars
-            if group_id and self._in_whitelist(group_id, self.vip_groups):
-                return self.vip_max_chars
-        return self.max_chars
+            is_vip = self._in_whitelist(sender_id, self.vip_users) or (
+                bool(group_id) and self._in_whitelist(group_id, self.vip_groups)
+            )
+            if is_vip:
+                vip_ratio = (
+                    self.vip_trim_target_ratio
+                    if self.vip_trim_target_ratio > 0
+                    else self.trim_target_ratio
+                )
+                return self.vip_max_chars, vip_ratio
+        return self.max_chars, self.trim_target_ratio
 
     def _calc_context_chars(self, contexts: list) -> int:
         """计算上下文列表的总字符数"""
