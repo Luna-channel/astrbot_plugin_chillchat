@@ -28,6 +28,18 @@
                 "options": ["payload_only", "in_place"],
                 "hint": "payload_only=仅裁剪发给AI的请求体（推荐，不破坏正式库历史记录，且自动排在BetaCore群聊重排之后）；in_place=旧版原地裁剪（会同步写回数据库）",
                 "default": "payload_only"
+            },
+            "enable_tool_excerpt": {
+                "description": "历史工具信息节选",
+                "type": "bool",
+                "hint": "仅在无损发送层生效：检查每个历史轮次的工具输出总字数，超过上限自动缩略显示；绝不修改原始上下文，也不影响当前轮正在执行的工具调用",
+                "default": true
+            },
+            "tool_excerpt_max_chars": {
+                "description": "单轮历史工具信息节选上限",
+                "type": "int",
+                "hint": "单个历史轮次内所有工具返回的总字符数超过此值时自动节选（默认500，设为0表示不限制）",
+                "default": 500
             }
         }
     },

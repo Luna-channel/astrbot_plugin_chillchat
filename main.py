@@ -19,7 +19,7 @@ _CHILLCHAT_HOOK_KEY = "chillchat_payload_trim"
 _CHILLCHAT_HOOK_PRIORITY = 20
 
 
-@register("chillchat", "柯尔", "上下文字符数裁剪插件（多档位）", "1.2.0")
+@register("chillchat", "柯尔", "上下文字符数裁剪插件（多档位）", "1.2.1")
 class ChillChat(Star):
     def __init__(self, context: Context, config: dict):
         super().__init__(context, config)
@@ -35,6 +35,10 @@ class ChillChat(Star):
         self.trim_mode = str(basic.get("trim_mode", "payload_only")).lower()
         if self.trim_mode not in ("payload_only", "in_place"):
             self.trim_mode = "payload_only"
+        self.enable_tool_excerpt = bool(basic.get("enable_tool_excerpt", True))
+        self.tool_excerpt_max_chars = max(
+            0, self._safe_int(basic.get("tool_excerpt_max_chars"), 500)
+        )
         # VIP设置
         vip = config.get("vip_settings") or {}
         self.vip_max_chars = self._safe_int(vip.get("vip_max_chars"), 0)
@@ -154,10 +158,154 @@ class ChillChat(Star):
         except Exception as e:
             logger.error(f"[ChillChat] 裁剪上下文时出错: {e}")
 
+    def _split_into_rounds(self, messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """按完整用户轮次分组：每条非续轮的 user 消息开启新的一轮，开头的孤儿消息归为首组。"""
+        rounds: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        for msg in messages:
+            starts_turn = (
+                isinstance(msg, dict)
+                and msg.get("role") == "user"
+                and not msg.get("_turn_continuation", False)
+            )
+            if starts_turn and current:
+                rounds.append(current)
+                current = []
+            current.append(msg)
+        if current:
+            rounds.append(current)
+        return rounds
+
+    def _truncate_tool_message(
+        self, msg: dict[str, Any], limit: int
+    ) -> dict[str, Any]:
+        """对单条 tool 消息创建缩略副本，绝不原地修改原消息对象。"""
+        limit = max(0, int(limit))
+        orig_len = self._calc_message_chars(msg)
+        if orig_len <= limit:
+            return msg
+
+        omitted = orig_len - limit
+        suffix = f"...\n[ChillChat: 工具输出已节选，原长 {orig_len} 字，已省略 {omitted} 字]"
+        # 防负优化：如果加上节选提示后反而比原文本更长，直接保留原文
+        if limit + len(suffix) >= orig_len:
+            return msg
+
+        copied = dict(msg)
+        content = msg.get("content", "")
+
+        if isinstance(content, str):
+            copied["content"] = content[:limit] + suffix
+            return copied
+
+        if isinstance(content, list):
+            remaining = limit
+            new_parts: list[Any] = []
+            appended_suffix = False
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    text = str(item.get("text", ""))
+                    if remaining <= 0:
+                        if not appended_suffix:
+                            new_item = dict(item)
+                            new_item["text"] = suffix
+                            new_parts.append(new_item)
+                            appended_suffix = True
+                        continue
+                    if len(text) <= remaining:
+                        new_parts.append(dict(item))
+                        remaining -= len(text)
+                    else:
+                        new_item = dict(item)
+                        new_item["text"] = text[:remaining] + suffix
+                        new_parts.append(new_item)
+                        remaining = 0
+                        appended_suffix = True
+                else:
+                    new_parts.append(item)
+            if not appended_suffix:
+                new_parts.append({"type": "text", "text": suffix})
+            copied["content"] = new_parts
+            return copied
+
+        return copied
+
+    def _excerpt_history_tools(
+        self, history: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """对历史轮次执行单轮工具总长度检查：单轮内 tool 总字符数超过阈值时自动节选副本。"""
+        before_chars = self._calc_context_chars(history)
+        if (
+            not history
+            or not self.enable_tool_excerpt
+            or self.tool_excerpt_max_chars <= 0
+        ):
+            return history, {
+                "rounds_excerpted": 0,
+                "tools_excerpted": 0,
+                "before_chars": before_chars,
+                "after_chars": before_chars,
+            }
+
+        limit = self.tool_excerpt_max_chars
+        rounds = self._split_into_rounds(history)
+        result: list[dict[str, Any]] = []
+        rounds_excerpted = 0
+        tools_excerpted = 0
+
+        for rnd in rounds:
+            tool_entries: list[tuple[int, int]] = []
+            for idx, msg in enumerate(rnd):
+                if isinstance(msg, dict) and msg.get("role") == "tool":
+                    tool_entries.append((idx, self._calc_message_chars(msg)))
+
+            round_tool_chars = sum(length for _, length in tool_entries)
+            if not tool_entries or round_tool_chars <= limit:
+                result.extend(rnd)
+                continue
+
+            # 水填充分配单轮预算：短工具输出原样保留，把剩余配额平均分给超长的工具输出
+            quotas: dict[int, int] = {}
+            sorted_entries = sorted(tool_entries, key=lambda item: item[1])
+            remaining_budget = limit
+            remaining_count = len(sorted_entries)
+            for idx, length in sorted_entries:
+                fair_cap = max(1, remaining_budget // remaining_count)
+                if length <= fair_cap:
+                    quotas[idx] = length
+                    remaining_budget = max(0, remaining_budget - length)
+                    remaining_count -= 1
+                else:
+                    quotas[idx] = fair_cap
+                    remaining_budget = max(0, remaining_budget - fair_cap)
+                    remaining_count -= 1
+
+            round_changed = False
+            for idx, msg in enumerate(rnd):
+                if idx in quotas and self._calc_message_chars(msg) > quotas[idx]:
+                    truncated = self._truncate_tool_message(msg, quotas[idx])
+                    result.append(truncated)
+                    if truncated is not msg:
+                        tools_excerpted += 1
+                        round_changed = True
+                else:
+                    result.append(msg)
+
+            if round_changed:
+                rounds_excerpted += 1
+
+        after_chars = self._calc_context_chars(result)
+        return result, {
+            "rounds_excerpted": rounds_excerpted,
+            "tools_excerpted": tools_excerpted,
+            "before_chars": before_chars,
+            "after_chars": after_chars,
+        }
+
     def _trim_history_list(
         self, history: list, effective_max: int, effective_ratio: float
     ) -> tuple[list, dict[str, int]]:
-        """对历史消息列表副本执行高水位裁剪 + 消息序列修复，不修改调用方原列表。"""
+        """对历史消息列表副本执行按完整轮次的高水位裁剪 + 保底不归零，不修改调用方原列表。"""
         original_chars = self._calc_context_chars(history)
         if original_chars <= effective_max:
             return history, {
@@ -168,14 +316,51 @@ class ChillChat(Star):
             }
 
         target_chars = max(1, int(effective_max * effective_ratio))
-        working = list(history)
-        total_chars = original_chars
-        original_count = len(working)
-        while total_chars > target_chars and len(working) > 1:
-            working.pop(0)
-            total_chars = self._calc_context_chars(working)
+        original_count = len(history)
+        rounds = self._split_into_rounds(history)
 
+        # 跳过开头不以 user 起始的孤儿碎片
+        while rounds and (
+            not isinstance(rounds[0][0], dict)
+            or rounds[0][0].get("role") != "user"
+            or rounds[0][0].get("_turn_continuation", False)
+        ):
+            rounds.pop(0)
+
+        if not rounds:
+            return [], {
+                "original_chars": original_chars,
+                "final_chars": 0,
+                "trimmed_count": original_count,
+                "target_chars": target_chars,
+            }
+
+        round_chars = [self._calc_context_chars(rnd) for rnd in rounds]
+        total_chars = sum(round_chars)
+
+        # 按完整轮次从最旧开始丢弃，保底至少保留最近 1 轮历史，绝不裁空导致上下文断点
+        drop_idx = 0
+        while total_chars > target_chars and len(rounds) - drop_idx > 1:
+            total_chars -= round_chars[drop_idx]
+            drop_idx += 1
+
+        kept_rounds = rounds[drop_idx:]
+        working = [msg for rnd in kept_rounds for msg in rnd]
         fixed = self._fix_contexts(working)
+
+        # 终极兜底：若最后一轮因异常工具结构被 _fix_contexts 滤空，则剥离工具保留 user + assistant 文本
+        if not fixed and kept_rounds:
+            fallback: list = []
+            for msg in kept_rounds[-1]:
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                if role == "user":
+                    fallback.append(msg)
+                elif role == "assistant" and not msg.get("tool_calls"):
+                    fallback.append(msg)
+            fixed = fallback
+
         final_chars = self._calc_context_chars(fixed)
         return fixed, {
             "original_chars": original_chars,
@@ -190,14 +375,19 @@ class ChillChat(Star):
         effective_max: int,
         effective_ratio: float,
     ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-        """无损裁剪发送层 payloads['messages']：保留 system 与当前轮消息，仅裁剪历史部分。"""
+        """无损处理发送层 payloads['messages']：保留 system 与当前轮，对历史轮次先做单轮工具节选再按轮裁剪。"""
+        empty_stats = {
+            "original_chars": 0,
+            "final_chars": 0,
+            "trimmed_count": 0,
+            "target_chars": effective_max,
+            "rounds_excerpted": 0,
+            "tools_excerpted": 0,
+            "excerpt_before_chars": 0,
+            "excerpt_after_chars": 0,
+        }
         if not isinstance(messages, list) or len(messages) <= 1:
-            return messages, {
-                "original_chars": 0,
-                "final_chars": 0,
-                "trimmed_count": 0,
-                "target_chars": effective_max,
-            }
+            return messages, empty_stats
 
         # 分离头部 system 消息
         sys_end = 0
@@ -211,28 +401,44 @@ class ChillChat(Star):
         system_msgs = messages[:sys_end]
         rest = messages[sys_end:]
 
-        # 找到最后一条 user 消息：其之前为历史上下文，其及之后为当前轮（含当前轮工具循环）
+        # 找到最后一条非续轮 user 消息：其之前为历史上下文，其及之后为当前轮（含当前轮工具循环）
         last_user_idx = -1
         for i in range(len(rest) - 1, -1, -1):
-            if isinstance(rest[i], dict) and rest[i].get("role") == "user":
+            if (
+                isinstance(rest[i], dict)
+                and rest[i].get("role") == "user"
+                and not rest[i].get("_turn_continuation", False)
+            ):
                 last_user_idx = i
                 break
+        if last_user_idx == -1:
+            for i in range(len(rest) - 1, -1, -1):
+                if isinstance(rest[i], dict) and rest[i].get("role") == "user":
+                    last_user_idx = i
+                    break
 
         if last_user_idx <= 0:
-            return messages, {
-                "original_chars": 0,
-                "final_chars": 0,
-                "trimmed_count": 0,
-                "target_chars": effective_max,
-            }
+            return messages, empty_stats
 
         history = rest[:last_user_idx]
         current_turn = rest[last_user_idx:]
 
-        trimmed_history, stats = self._trim_history_list(
-            history, effective_max, effective_ratio
+        # 第一步：对已结束的历史轮次执行单轮工具长度检查与节选（不碰当前轮、不碰原始对象）
+        excerpted_history, excerpt_stats = self._excerpt_history_tools(history)
+
+        # 第二步：按完整轮次执行高水位裁剪（保底不归零）
+        trimmed_history, trim_stats = self._trim_history_list(
+            excerpted_history, effective_max, effective_ratio
         )
-        if stats["trimmed_count"] <= 0:
+
+        stats = {
+            **trim_stats,
+            "rounds_excerpted": excerpt_stats["rounds_excerpted"],
+            "tools_excerpted": excerpt_stats["tools_excerpted"],
+            "excerpt_before_chars": excerpt_stats["before_chars"],
+            "excerpt_after_chars": excerpt_stats["after_chars"],
+        }
+        if stats["tools_excerpted"] <= 0 and stats["trimmed_count"] <= 0:
             return messages, stats
 
         return system_msgs + trimmed_history + current_turn, stats
@@ -260,16 +466,24 @@ class ChillChat(Star):
         new_messages, stats = self.trim_payload_messages(
             messages, effective_max, effective_ratio
         )
-        if stats["trimmed_count"] > 0:
-            # 同步切片更新临时 context_query，确保图片报错重试时也使用裁剪结果（绝不碰数据库）
+        if stats["tools_excerpted"] > 0 or stats["trimmed_count"] > 0:
+            # 同步切片更新临时 context_query，确保图片报错重试时也使用处理结果（绝不碰数据库）
             messages[:] = new_messages
             payloads["messages"] = messages
-            logger.info(
-                f"[ChillChat] (无损发送层) 触发上限({effective_max})，按比例({effective_ratio:.2f})裁剪了 "
-                f"{stats['trimmed_count']} 条发包历史（正式库未改动），"
-                f"字符数: {stats['original_chars']} -> {stats['final_chars']} "
-                f"(目标 <= {stats['target_chars']})"
-            )
+            if stats["tools_excerpted"] > 0:
+                logger.debug(
+                    f"[ChillChat] (无损发送层) 历史工具节选：压缩了 {stats['rounds_excerpted']} 轮共 "
+                    f"{stats['tools_excerpted']} 条工具输出（正式库未改动），"
+                    f"字符数: {stats['excerpt_before_chars']} -> {stats['excerpt_after_chars']} "
+                    f"(单轮工具上限 {self.tool_excerpt_max_chars})"
+                )
+            if stats["trimmed_count"] > 0:
+                logger.debug(
+                    f"[ChillChat] (无损发送层) 触发上限({effective_max})，按比例({effective_ratio:.2f})裁剪了 "
+                    f"{stats['trimmed_count']} 条发包历史（正式库未改动），"
+                    f"字符数: {stats['original_chars']} -> {stats['final_chars']} "
+                    f"(目标 <= {stats['target_chars']})"
+                )
 
     def _install_payload_hook(self) -> bool:
         try:
@@ -369,23 +583,26 @@ class ChillChat(Star):
                 return self.vip_max_chars, vip_ratio
         return self.max_chars, self.trim_target_ratio
 
+    def _calc_message_chars(self, ctx: Any) -> int:
+        """计算单条消息的字符数"""
+        if not isinstance(ctx, dict):
+            return 0
+        content = ctx.get("content", "")
+        if isinstance(content, str):
+            return len(content)
+        if isinstance(content, list):
+            total = 0
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    total += len(str(item.get("text", "")))
+            return total
+        return 0
+
     def _calc_context_chars(self, contexts: list) -> int:
         """计算上下文列表的总字符数"""
         if not contexts:
             return 0
-        total = 0
-        for ctx in contexts:
-            if not isinstance(ctx, dict):
-                continue
-            content = ctx.get("content", "")
-            if isinstance(content, str):
-                total += len(content)
-            elif isinstance(content, list):
-                # 处理多模态消息（图片+文字）
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
-                        total += len(str(item.get("text", "")))
-        return total
+        return sum(self._calc_message_chars(ctx) for ctx in contexts)
 
     def _fix_contexts(self, contexts: list) -> list:
         """修复裁剪后的上下文列表，确保符合 LLM API 要求。
